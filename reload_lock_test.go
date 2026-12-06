@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"sync"
@@ -430,5 +431,79 @@ func TestConcurrentReadersDuringRepeatedReloads(t *testing.T) {
 
 	if err := h.p.Health(context.Background()); err != nil {
 		t.Fatalf("Health after the reload storm: %v", err)
+	}
+}
+
+func writeDegradedPGConfig(t *testing.T, path string, port int) {
+	t.Helper()
+	body := fmt.Sprintf(`{"host":"localhost","port":%d,"user":"u","database":"d","ssl_mode":"disable","max_conns":2,"degraded_mode":true,"health_when_degraded":"ready"}`, port)
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+}
+
+// closedPort returns a local port nothing listens on.
+func closedPort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "localhost:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	return port
+}
+
+// A reload that cannot reach its server is rejected, and a rejected reload must
+// not change degraded_mode or health_when_degraded. The old code wrote both
+// before the ping, so a rejected config with health_when_degraded=ready would
+// have made /readyz report ready the next time the database was down.
+func TestRejectedReloadLeavesDegradedUntouched(t *testing.T) {
+	a := startFakePG(t, nil)
+	h := newReloadHarness(t, a, 2*time.Second)
+	before := h.p.Pool()
+	degraded, health := h.p.degradedPolicy()
+	if degraded || health != "not_ready" {
+		t.Fatalf("test needs degraded mode off at start, got %v %q", degraded, health)
+	}
+
+	writeDegradedPGConfig(t, h.path, closedPort(t))
+	if err := h.conf.Reload("postgresql"); err != nil {
+		t.Fatalf("conf.Reload: %v", err)
+	}
+	// Whichever of the watcher or Reload delivered the change, this runs after
+	// the new value is loaded and is serialized with any in-flight attempt.
+	h.p.OnConfigReload("postgresql", nil)
+
+	if h.p.Pool() != before {
+		t.Fatal("rejected reload replaced the pool")
+	}
+	degraded, health = h.p.degradedPolicy()
+	if degraded || health != "not_ready" {
+		t.Fatalf("rejected reload leaked settings: degraded %v health %q", degraded, health)
+	}
+	if err := h.p.Health(context.Background()); err != nil {
+		t.Fatalf("Health after rejected reload: %v", err)
+	}
+}
+
+// The same settings are committed when the reload succeeds, together with the
+// pool that was built from them.
+func TestAcceptedReloadCommitsDegraded(t *testing.T) {
+	a := startFakePG(t, nil)
+	b := startFakePG(t, nil)
+	h := newReloadHarness(t, a, 3*time.Second)
+	before := h.p.Pool()
+
+	writeDegradedPGConfig(t, h.path, b.port())
+	go func() { _ = h.conf.Reload("postgresql") }()
+	h.awaitNewPool(t, before, 10*time.Second)
+
+	degraded, health := h.p.degradedPolicy()
+	if !degraded || health != "ready" {
+		t.Fatalf("accepted reload did not commit settings: degraded %v health %q", degraded, health)
+	}
+	if err := h.p.Health(context.Background()); err != nil {
+		t.Fatalf("Health after accepted reload: %v", err)
 	}
 }

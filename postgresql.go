@@ -856,9 +856,11 @@ func (c *CFPostgres) Init(ctx context.Context, fw *cf.CaerusFramework) error {
 //
 // Locking: the new pool is built and pinged without holding mu, so Pool(),
 // Health() and Metrics() keep answering from the previous pool while the dial
-// is in flight. mu is taken only to swap the pointer. The replaced pool is
-// closed in the background because pgxpool.Pool.Close waits for every
-// checked-out connection to come back.
+// is in flight. mu is taken only to swap the pointer and, in the same step,
+// to commit degraded_mode and health_when_degraded. A rejected reload
+// therefore leaves those settings as they were. The replaced pool is closed
+// in the background because pgxpool.Pool.Close waits for every checked-out
+// connection to come back.
 func (c *CFPostgres) OnConfigReload(source string, cfg any) {
 	c.reloadMu.Lock()
 	defer c.reloadMu.Unlock()
@@ -876,17 +878,14 @@ func (c *CFPostgres) OnConfigReload(source string, cfg any) {
 		c.logger.Error("cf_postgres: config reload rejected", "err", err)
 		return
 	}
-	c.mu.Lock()
-	c.degradedMode = degrade
-	c.healthWhenDegraded = healthDegraded
-	c.mu.Unlock()
 
 	newPool, err := c.buildPool(poolCfg)
 	if err != nil {
+		// Nothing was applied, so the previous pool and DegradedMode stay.
 		c.logger.Error("cf_postgres: config reload failed; keeping previous", "err", err)
 		return
 	}
-	old, ok := c.installPool(newPool, poolCfg)
+	old, ok := c.installPool(newPool, poolCfg, degrade, healthDegraded)
 	if !ok {
 		newPool.Close() // shut down while we were dialing; nothing to swap into
 		return
@@ -918,12 +917,13 @@ func (c *CFPostgres) buildPool(poolCfg *pgxpool.Config) (*pgxpool.Pool, error) {
 	return pool, nil
 }
 
-// installPool swaps newPool in under mu (a pointer swap, nothing slow) and
-// returns the pool it replaced. ok is false when the component was shut down
-// while the new pool was being built; the caller must then close newPool. A
-// non-nil old pool has been registered with closeWG and must be handed to
-// retirePool.
-func (c *CFPostgres) installPool(newPool *pgxpool.Pool, poolCfg *pgxpool.Config) (old *pgxpool.Pool, ok bool) {
+// installPool swaps newPool in under mu (a pointer swap, nothing slow),
+// commits the DegradedMode settings the pool was built under, and returns the
+// pool it replaced. ok is false when the component was shut down while the new
+// pool was being built; nothing is committed then and the caller must close
+// newPool. A non-nil old pool has been registered with closeWG and must be
+// handed to retirePool.
+func (c *CFPostgres) installPool(newPool *pgxpool.Pool, poolCfg *pgxpool.Config, degrade bool, healthDegraded string) (old *pgxpool.Pool, ok bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.initDone.Load() {
@@ -932,6 +932,8 @@ func (c *CFPostgres) installPool(newPool *pgxpool.Pool, poolCfg *pgxpool.Config)
 	old = c.pool
 	c.pool = newPool
 	c.poolConfig = poolCfg
+	c.degradedMode = degrade
+	c.healthWhenDegraded = healthDegraded
 	c.liveConnected.Store(true)
 	c.degradedUnreachable.Store(false)
 	if old != nil {
