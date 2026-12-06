@@ -6,7 +6,6 @@ import (
 	"time"
 
 	cf_logs "github.com/caerus-framework/caerus-framework-logs"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 const (
@@ -54,15 +53,26 @@ func reconnectJitter(d time.Duration) time.Duration {
 	return time.Duration(rand.Int64N(int64(d/4) + 1))
 }
 
+// reconnectOnce runs one iteration of the degraded-mode reconnect loop. It
+// pings the current pool and, when that fails, builds a replacement. Both the
+// ping and the dial happen without holding mu (see reloadMu): this loop ticks
+// every few seconds even while the database is healthy, so holding mu here
+// would stall every Pool() caller for up to pingTimeout on each tick.
 func (c *CFPostgres) reconnectOnce() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if !c.initDone.Load() {
+	c.reloadMu.Lock()
+	defer c.reloadMu.Unlock()
+
+	c.mu.RLock()
+	initDone := c.initDone.Load()
+	pool := c.pool
+	poolCfg := c.poolConfig
+	c.mu.RUnlock()
+	if !initDone {
 		return false
 	}
-	if c.pool != nil {
+	if pool != nil {
 		pingCtx, cancel := context.WithTimeout(context.Background(), c.pingTimeout)
-		err := c.pool.Ping(pingCtx)
+		err := pool.Ping(pingCtx)
 		cancel()
 		if err == nil {
 			c.liveConnected.Store(true)
@@ -72,29 +82,20 @@ func (c *CFPostgres) reconnectOnce() bool {
 		c.liveConnected.Store(false)
 		c.degradedUnreachable.Store(true)
 	}
-	poolCfg := c.poolConfig
 	if poolCfg == nil {
 		return false
 	}
-	newPool, err := pgxpool.NewWithConfig(context.Background(), poolCfg)
+	newPool, err := c.buildPool(poolCfg)
 	if err != nil {
-		c.logger.Error("cf_postgres: reconnect create pool failed", "err", err)
+		c.logger.Error("cf_postgres: reconnect failed", "err", err)
 		return false
 	}
-	pingCtx, cancel := context.WithTimeout(context.Background(), c.pingTimeout)
-	err = newPool.Ping(pingCtx)
-	cancel()
-	if err != nil {
-		newPool.Close()
+	old, ok := c.installPool(newPool, poolCfg)
+	if !ok {
+		newPool.Close() // shut down while we were dialing
 		return false
 	}
-	old := c.pool
-	c.pool = newPool
-	c.liveConnected.Store(true)
-	c.degradedUnreachable.Store(false)
-	if old != nil {
-		old.Close()
-	}
+	c.retirePool(old)
 	c.logger.Info("cf_postgres: reconnected",
 		"host", poolCfg.ConnConfig.Host,
 		"port", poolCfg.ConnConfig.Port,

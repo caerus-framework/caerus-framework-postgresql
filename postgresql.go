@@ -507,6 +507,17 @@ type CFPostgres struct {
 	degradedModeUses    atomic.Uint64
 	reconnectCancel     context.CancelFunc
 	reconnectWG         sync.WaitGroup
+	// reloadMu serializes the code paths that replace the pool (config reload
+	// and the degraded-mode reconnect loop). Those paths dial and ping the
+	// database, which is slow, so they must not run under mu: Pool(), Health()
+	// and Metrics() take mu and would stall behind a slow dial. reloadMu is never
+	// taken by a reader; mu is held only for the pointer swap.
+	reloadMu sync.Mutex
+	// closeWG tracks replaced pools that are still draining in a background
+	// goroutine. pgxpool.Pool.Close blocks until every checked-out connection is
+	// returned, so a long-running query on the old pool must not hold up the new
+	// one. Shutdown waits on it (bounded by its context).
+	closeWG sync.WaitGroup
 }
 
 // New creates a postgresql component. The pool is created and pinged at Init,
@@ -749,7 +760,7 @@ func (c *CFPostgres) Init(ctx context.Context, fw *cf.CaerusFramework) error {
 
 	poolCfg := c.poolConfig
 	if c.configSource != "" {
-		cfg, degrade, healthDegraded, err := c.poolConfigFromSource()
+		cfg, degrade, healthDegraded, err := c.poolConfigFromSource(c.degradedMode, c.healthWhenDegraded)
 		if err != nil {
 			return err
 		}
@@ -842,39 +853,45 @@ func (c *CFPostgres) Init(ctx context.Context, fw *cf.CaerusFramework) error {
 // configuration). The fresh value is delivered as cfg but the pool is rebuilt
 // from the source so the translation stays in one place. On failure the
 // previous pool is kept (last-good).
+//
+// Locking: the new pool is built and pinged without holding mu, so Pool(),
+// Health() and Metrics() keep answering from the previous pool while the dial
+// is in flight. mu is taken only to swap the pointer. The replaced pool is
+// closed in the background because pgxpool.Pool.Close waits for every
+// checked-out connection to come back.
 func (c *CFPostgres) OnConfigReload(source string, cfg any) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if source != c.configSource || !c.initDone.Load() || c.fw == nil {
+	c.reloadMu.Lock()
+	defer c.reloadMu.Unlock()
+
+	c.mu.RLock()
+	active := source == c.configSource && c.initDone.Load() && c.fw != nil
+	curDegraded, curHealth := c.degradedMode, c.healthWhenDegraded
+	c.mu.RUnlock()
+	if !active {
 		return
 	}
-	poolCfg, degrade, healthDegraded, err := c.poolConfigFromSource()
+
+	poolCfg, degrade, healthDegraded, err := c.poolConfigFromSource(curDegraded, curHealth)
 	if err != nil {
 		c.logger.Error("cf_postgres: config reload rejected", "err", err)
 		return
 	}
+	c.mu.Lock()
 	c.degradedMode = degrade
 	c.healthWhenDegraded = healthDegraded
-	ctx, cancel := context.WithTimeout(context.Background(), c.pingTimeout)
-	defer cancel()
-	newPool, err := pgxpool.NewWithConfig(ctx, poolCfg)
+	c.mu.Unlock()
+
+	newPool, err := c.buildPool(poolCfg)
 	if err != nil {
-		c.logger.Error("cf_postgres: config reload create pool failed; keeping previous", "err", err)
+		c.logger.Error("cf_postgres: config reload failed; keeping previous", "err", err)
 		return
 	}
-	if err := newPool.Ping(ctx); err != nil {
-		newPool.Close()
-		c.logger.Error("cf_postgres: config reload ping failed; keeping previous", "err", err)
+	old, ok := c.installPool(newPool, poolCfg)
+	if !ok {
+		newPool.Close() // shut down while we were dialing; nothing to swap into
 		return
 	}
-	old := c.pool
-	c.pool = newPool
-	c.poolConfig = poolCfg
-	c.liveConnected.Store(true)
-	c.degradedUnreachable.Store(false)
-	if old != nil {
-		old.Close()
-	}
+	c.retirePool(old)
 	c.logger.Info("cf_postgres: reconnected after config reload",
 		"host", poolCfg.ConnConfig.Host,
 		"port", poolCfg.ConnConfig.Port,
@@ -883,7 +900,74 @@ func (c *CFPostgres) OnConfigReload(source string, cfg any) {
 	)
 }
 
-func (c *CFPostgres) poolConfigFromSource() (*pgxpool.Config, bool, string, error) {
+// buildPool creates a pool from poolCfg and pings it, bounded by pingTimeout.
+// It takes no lock: it only reads fields that never change after New, and it
+// must stay that way so a slow dial cannot block Pool() callers. The caller
+// owns the returned pool (and must Close it if it is not installed).
+func (c *CFPostgres) buildPool(poolCfg *pgxpool.Config) (*pgxpool.Pool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), c.pingTimeout)
+	defer cancel()
+	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
+	if err != nil {
+		return nil, fmt.Errorf("create pool: %w", err)
+	}
+	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("ping: %w", err)
+	}
+	return pool, nil
+}
+
+// installPool swaps newPool in under mu (a pointer swap, nothing slow) and
+// returns the pool it replaced. ok is false when the component was shut down
+// while the new pool was being built; the caller must then close newPool. A
+// non-nil old pool has been registered with closeWG and must be handed to
+// retirePool.
+func (c *CFPostgres) installPool(newPool *pgxpool.Pool, poolCfg *pgxpool.Config) (old *pgxpool.Pool, ok bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.initDone.Load() {
+		return nil, false
+	}
+	old = c.pool
+	c.pool = newPool
+	c.poolConfig = poolCfg
+	c.liveConnected.Store(true)
+	c.degradedUnreachable.Store(false)
+	if old != nil {
+		// Add happens while initDone is still true under mu; Shutdown flips it
+		// under the same mu before it Waits, so Add never races Wait.
+		c.closeWG.Add(1)
+	}
+	return old, true
+}
+
+// retirePool closes a replaced pool without blocking the caller. Close waits
+// for checked-out connections, so a slow query on the old pool delays only this
+// goroutine, never the new pool or the readiness probe.
+func (c *CFPostgres) retirePool(old *pgxpool.Pool) {
+	if old == nil {
+		return
+	}
+	go func() {
+		defer c.closeWG.Done()
+		old.Close()
+	}()
+}
+
+// degradedPolicy returns the DegradedMode switch and health_when_degraded
+// policy, which a config reload can change while Health/Metrics read them.
+func (c *CFPostgres) degradedPolicy() (degraded bool, healthWhenDegraded string) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.degradedMode, c.healthWhenDegraded
+}
+
+// poolConfigFromSource builds the pool config from the bound source. The
+// current DegradedMode switch and health policy are passed in (rather than
+// read from c) because Init calls this with mu held and reload calls it
+// without, and RWMutex is not reentrant.
+func (c *CFPostgres) poolConfigFromSource(curDegraded bool, curHealth string) (*pgxpool.Config, bool, string, error) {
 	conf, ok := cf.Get[*cf_configuration.Configuration](c.fw)
 	if !ok {
 		return nil, false, "", errors.New("cf_postgres: configuration component not registered")
@@ -899,7 +983,7 @@ func (c *CFPostgres) poolConfigFromSource() (*pgxpool.Config, bool, string, erro
 	if err := applyTLSFiles(cfg.ConnConfig, c.tlsFiles); err != nil {
 		return nil, false, "", err
 	}
-	degrade, healthDegraded := degradedModeFromConfig(loaded, c.degradedMode, c.healthWhenDegraded)
+	degrade, healthDegraded := degradedModeFromConfig(loaded, curDegraded, curHealth)
 	return cfg, degrade, healthDegraded, nil
 }
 
@@ -1038,7 +1122,6 @@ func (c *CFPostgres) Shutdown(ctx context.Context) error {
 	}
 
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.logsSub != nil {
 		c.logsSub.Unsubscribe()
 		c.logsSub = nil
@@ -1046,13 +1129,33 @@ func (c *CFPostgres) Shutdown(ctx context.Context) error {
 	c.initDone.Store(false)
 	c.liveConnected.Store(false)
 	c.degradedUnreachable.Store(false)
-	if c.pool == nil {
-		return nil
-	}
 	pool := c.pool
 	c.pool = nil
-	pool.Close()
-	return nil
+	if pool != nil {
+		c.closeWG.Add(1)
+	}
+	c.mu.Unlock()
+
+	// Close outside mu: it waits for checked-out connections, and Health() /
+	// Pool() callers must not queue behind it. The wait below is bounded by
+	// ctx so a stuck query cannot hang process shutdown past its deadline.
+	if pool != nil {
+		go func() {
+			defer c.closeWG.Done()
+			pool.Close()
+		}()
+	}
+	drained := make(chan struct{})
+	go func() {
+		c.closeWG.Wait()
+		close(drained)
+	}()
+	select {
+	case <-drained:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("cf_postgres: shutdown: pools still draining: %w", ctx.Err())
+	}
 }
 
 // Pool returns the pgx connection pool. It is non-nil after a successful Init
@@ -1091,12 +1194,14 @@ func (c *CFPostgres) WithinTx(ctx context.Context, fn func(pgx.Tx) error) error 
 // health_when_degraded (default not_ready → still unhealthy for /readyz).
 func (c *CFPostgres) Health(ctx context.Context) error {
 	pool := c.Pool()
+	degraded, healthPolicy := c.degradedPolicy()
+	readyWhenDegraded := degraded && healthPolicy == "ready"
 	if pool == nil {
 		c.liveConnected.Store(false)
 		if c.initDone.Load() {
 			c.degradedUnreachable.Store(true)
 		}
-		if c.initDone.Load() && c.degradedMode && c.healthWhenDegraded == "ready" {
+		if c.initDone.Load() && readyWhenDegraded {
 			return nil
 		}
 		return errors.New("cf_postgres: pool is not initialized")
@@ -1104,7 +1209,7 @@ func (c *CFPostgres) Health(ctx context.Context) error {
 	if err := pool.Ping(ctx); err != nil {
 		c.liveConnected.Store(false)
 		c.degradedUnreachable.Store(true)
-		if c.degradedMode && c.healthWhenDegraded == "ready" {
+		if readyWhenDegraded {
 			return nil
 		}
 		return err
@@ -1136,7 +1241,11 @@ func (c *CFPostgres) Metrics() []cf_observability.Metric {
 		degraded = 1
 	}
 	labels := map[string]string{"component": c.Name()}
-	if cc := c.poolConfig.ConnConfig; cc != nil {
+	c.mu.RLock()
+	poolConfig := c.poolConfig
+	c.mu.RUnlock()
+	degradedMode, healthWhenDegraded := c.degradedPolicy()
+	if cc := poolConfig.ConnConfig; cc != nil {
 		labels["database"] = cc.Database
 		labels["user"] = cc.User
 		labels["host"] = cc.Host
@@ -1145,8 +1254,8 @@ func (c *CFPostgres) Metrics() []cf_observability.Metric {
 	infoLabels := copyLabels(labels)
 	infoLabels["live"] = strconv.FormatBool(c.liveConnected.Load())
 	degradedLabels := copyLabels(labels)
-	degradedLabels["degraded_mode"] = strconv.FormatBool(c.degradedMode)
-	degradedLabels["health_when_degraded"] = c.healthWhenDegraded
+	degradedLabels["degraded_mode"] = strconv.FormatBool(degradedMode)
+	degradedLabels["health_when_degraded"] = healthWhenDegraded
 	ms := []cf_observability.Metric{
 		{
 			Name:   "postgresql_info",
