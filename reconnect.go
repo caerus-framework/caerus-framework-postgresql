@@ -66,6 +66,7 @@ func (c *CFPostgres) reconnectOnce() bool {
 	initDone := c.initDone.Load()
 	pool := c.pool
 	poolCfg := c.poolConfig
+	degrade, healthDegraded := c.degradedMode, c.healthWhenDegraded
 	c.mu.RUnlock()
 	if !initDone {
 		return false
@@ -90,7 +91,7 @@ func (c *CFPostgres) reconnectOnce() bool {
 		c.logger.Error("cf_postgres: reconnect failed", "err", err)
 		return false
 	}
-	old, ok := c.installPool(newPool, poolCfg)
+	old, ok := c.installPool(newPool, poolCfg, degrade, healthDegraded)
 	if !ok {
 		newPool.Close() // shut down while we were dialing
 		return false
