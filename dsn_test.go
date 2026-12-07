@@ -72,3 +72,65 @@ func TestOverlayDSNWins(t *testing.T) {
 		t.Fatalf("SSLMode = %q", cfg.SSLMode)
 	}
 }
+
+// fuzzPGSecret is planted in every fuzz input. An error must never echo it.
+const fuzzPGSecret = "fuzz-secret"
+
+var fuzzPGSeeds = []string{
+	"@db.example:5433/appdb?sslmode=require",
+	"@[",
+	"@db.example:notaport/appdb",
+	"@db.example/appdb?sslmode=%zz",
+	"@/appdb?host=/var/run/postgresql",
+	"",
+}
+
+func FuzzParseDSN(f *testing.F) {
+	for _, s := range fuzzPGSeeds {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, rest string) {
+		_, err := ParseDSN("postgres://alice:" + fuzzPGSecret + "@" + rest)
+		if err != nil && strings.Contains(err.Error(), fuzzPGSecret) {
+			t.Fatalf("error echoes the password for %q: %v", rest, err)
+		}
+	})
+}
+
+func FuzzParseDSNKeyword(f *testing.F) {
+	for _, s := range []string{
+		"host=db.example port=5433 dbname=appdb sslmode=require",
+		"port=notaport",
+		"sslmode='",
+		"=",
+		"",
+	} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, rest string) {
+		_, err := ParseDSN("host=db.example password=" + fuzzPGSecret + " " + rest)
+		if err != nil && strings.Contains(err.Error(), fuzzPGSecret) {
+			t.Fatalf("error echoes the password for %q: %v", rest, err)
+		}
+	})
+}
+
+func FuzzOverlayDSN(f *testing.F) {
+	for _, s := range fuzzPGSeeds {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, rest string) {
+		cfg := PostgresConfig{Host: "file-host", Port: 1, User: "file-user", Password: "file-pw", Database: "file-db", SSLMode: "verify-full", MaxConns: 3}
+		before := cfg
+		err := OverlayDSN(&cfg, "postgres://alice:"+fuzzPGSecret+"@"+rest)
+		if err == nil {
+			return
+		}
+		if strings.Contains(err.Error(), fuzzPGSecret) {
+			t.Fatalf("error echoes the password for %q: %v", rest, err)
+		}
+		if !reflect.DeepEqual(before, cfg) {
+			t.Fatalf("failed overlay changed config for %q: %+v -> %+v", rest, before, cfg)
+		}
+	})
+}
